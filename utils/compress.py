@@ -8,8 +8,9 @@ def compress_video(input_video_path, output_video_path):
         return
 
     # Execute ffmpeg command to compress video
-    command = f'ffmpeg -i "{input_video_path}" -c:v libx264 -crf 18 -preset slow -c:a copy "{output_video_path}"'
-    subprocess.run(command, shell=True)
+    command = ["ffmpeg", "-i", input_video_path, "-c:v", "libx264", "-crf", "18",
+               "-preset", "slow", "-c:a", "copy", output_video_path]
+    subprocess.run(command)
 
     # Check if output file exists
     if os.path.exists(output_video_path):

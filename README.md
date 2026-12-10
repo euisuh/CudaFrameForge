@@ -124,10 +124,18 @@ utilities in this repository.
 
 - CUDA/NPP processing requires NVIDIA hardware and is not exercised by the
   GPU-free GitHub Actions check.
-- GPU buffers are allocated per frame; the implementation favors clarity over
+- GPU buffers are allocated and freed per frame; the implementation favors clarity over
   allocation reuse and asynchronous execution.
 - The filter uses only the green channel and horizontal Scharr response; it
   does not combine horizontal and vertical gradients.
 - Output depends on local MP4V codec support.
 - CUDA and NPP errors are not yet surfaced through explicit status checks.
 - Demo GIFs are illustrative; they are not benchmark artifacts.
+- `nppiFilterScharrHoriz_32f_C1R` is called on the full frame without a border
+  variant, so the outermost pixel ring reads past the ROI.
+- `utils/compress.py` and `utils/createGif.py` have the demo video paths
+  hard-coded; edit them before running. The source videos are not in the repo.
+
+## License
+
+MIT. See [`LICENSE`](LICENSE).
