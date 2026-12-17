@@ -4,34 +4,33 @@ void enhanceVideoFrame(cv::Mat &inputMat, cv::VideoWriter &videoStream) {
     int matType = inputMat.type();
     int matStep = inputMat.step;
     inputMat.convertTo(inputMat, CV_32FC3);
-    Npp32f *gpuInputMat, *gpuProcessedResult;
+    DeviceBuffer gpuInputMat, gpuProcessedResult, gpuGreenFilterOutput;
     size_t stride;
 
     // Memory allocation on GPU and transfer of input matrix
-    CUDA_CHECK(cudaMallocPitch(&gpuInputMat, &stride, 3 * inputMat.cols * sizeof(Npp32f), inputMat.rows));
-    CUDA_CHECK(cudaMemcpy2D(gpuInputMat, stride, inputMat.ptr(), inputMat.step, 3 * inputMat.cols * sizeof(Npp32f), inputMat.rows, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMallocPitch(&gpuInputMat.ptr, &stride, 3 * inputMat.cols * sizeof(Npp32f), inputMat.rows));
+    CUDA_CHECK(cudaMemcpy2D(gpuInputMat.ptr, stride, inputMat.ptr(), inputMat.step, 3 * inputMat.cols * sizeof(Npp32f), inputMat.rows, cudaMemcpyHostToDevice));
 
     // Set up buffers for channel separation
-    Npp32f* gpuGreenFilterOutput;
     size_t filterStride;
-    CUDA_CHECK(cudaMallocPitch(&gpuProcessedResult, &filterStride, inputMat.cols * sizeof(Npp32f), inputMat.rows));
-    CUDA_CHECK(cudaMallocPitch(&gpuGreenFilterOutput, &filterStride, inputMat.cols * sizeof(Npp32f), inputMat.rows));
+    CUDA_CHECK(cudaMallocPitch(&gpuProcessedResult.ptr, &filterStride, inputMat.cols * sizeof(Npp32f), inputMat.rows));
+    CUDA_CHECK(cudaMallocPitch(&gpuGreenFilterOutput.ptr, &filterStride, inputMat.cols * sizeof(Npp32f), inputMat.rows));
 
     NppiSize roi;
     roi.width = inputMat.cols;
     roi.height = inputMat.rows;
 
     // Channel isolation (green)
-    NPP_CHECK(nppiCopy_32f_C3C1R(gpuInputMat + 1, stride, gpuGreenFilterOutput, filterStride, roi));
+    NPP_CHECK(nppiCopy_32f_C3C1R(gpuInputMat.ptr + 1, stride, gpuGreenFilterOutput.ptr, filterStride, roi));
 
     // Apply Scharr horizontal filter for edge detection
-    NPP_CHECK(nppiFilterScharrHoriz_32f_C1R(gpuGreenFilterOutput, filterStride, gpuProcessedResult, filterStride, roi));
+    NPP_CHECK(nppiFilterScharrHoriz_32f_C1R(gpuGreenFilterOutput.ptr, filterStride, gpuProcessedResult.ptr, filterStride, roi));
 
     // Prepare the matrix for final output
     cv::Mat channelMat(inputMat.rows, inputMat.cols, CV_32FC1);
     cv::Mat grayMat(inputMat.rows, inputMat.cols, matType);
 
-    CUDA_CHECK(cudaMemcpy2D(channelMat.ptr(), channelMat.step, gpuProcessedResult, filterStride, inputMat.cols * sizeof(Npp32f), inputMat.rows, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy2D(channelMat.ptr(), channelMat.step, gpuProcessedResult.ptr, filterStride, inputMat.cols * sizeof(Npp32f), inputMat.rows, cudaMemcpyDeviceToHost));
     channelMat.convertTo(channelMat, CV_8UC1);
     cv::cvtColor(channelMat, grayMat, cv::COLOR_GRAY2BGR);
 
@@ -39,9 +38,9 @@ void enhanceVideoFrame(cv::Mat &inputMat, cv::VideoWriter &videoStream) {
     videoStream.write(grayMat);
 
     // Release GPU resources
-    CUDA_CHECK(cudaFree(gpuInputMat));
-    CUDA_CHECK(cudaFree(gpuProcessedResult));
-    CUDA_CHECK(cudaFree(gpuGreenFilterOutput));
+    gpuInputMat.release();
+    gpuProcessedResult.release();
+    gpuGreenFilterOutput.release();
 }
 
 __host__ int main(int argc, char** argv) {

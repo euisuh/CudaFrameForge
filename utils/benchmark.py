@@ -24,7 +24,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from venturi import edge_detection  # noqa: E402
 
 
-def timed(fn, runs):
+def timed(fn, runs, warmup):
+    # Untimed warm-up runs absorb one-off costs (disk cache, first CUDA/NPP init
+    # and JIT) that would otherwise inflate the first timed run and the mean.
+    for _ in range(warmup):
+        fn()
     times = []
     for _ in range(runs):
         t0 = time.perf_counter()
@@ -42,16 +46,25 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("input_video")
     p.add_argument("--runs", type=int, default=3)
+    p.add_argument("--warmup", type=int, default=1, help="untimed runs before timing")
     p.add_argument("--binary", default="./venturi_processor")
     p.add_argument("--out", default="results/benchmark.json")
     p.add_argument("--workdir", default="results", help="where per-run output videos are written")
     args = p.parse_args()
+    if args.runs < 1 or args.warmup < 0:
+        p.error("--runs must be >= 1 and --warmup >= 0")
 
     cap = cv2.VideoCapture(args.input_video)
     if not cap.isOpened():
         sys.exit(f"cannot open {args.input_video}")
-    frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     size = [int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))]
+    # CAP_PROP_FRAME_COUNT is container metadata and can be 0 or wrong; count by
+    # decoding so fps is computed from the frames actually processed.
+    frames = 0
+    while cap.grab():
+        frames += 1
+    if frames == 0:
+        sys.exit(f"no frames decoded from {args.input_video}")
     cap.release()
 
     os.makedirs(args.workdir, exist_ok=True)
@@ -63,10 +76,11 @@ def main():
         "frames": frames,
         "frame_size": size,
         "runs": args.runs,
+        "warmup_runs": args.warmup,
         "machine": platform.platform(),
         "opencv": cv2.__version__,
     }
-    result["cpu"] = summarize(timed(lambda: edge_detection(args.input_video, cpu_out), args.runs), frames)
+    result["cpu"] = summarize(timed(lambda: edge_detection(args.input_video, cpu_out), args.runs, args.warmup), frames)
 
     if not os.path.exists(args.binary):
         result["gpu"] = {"skipped": f"binary {args.binary} not found (run `make build`)"}
@@ -75,7 +89,7 @@ def main():
     else:
         def run_gpu():
             subprocess.run([args.binary, args.input_video, gpu_out], check=True, stdout=subprocess.DEVNULL)
-        result["gpu"] = summarize(timed(run_gpu, args.runs), frames)
+        result["gpu"] = summarize(timed(run_gpu, args.runs, args.warmup), frames)
         result["cpu_over_gpu_time_ratio"] = result["cpu"]["mean_seconds"] / result["gpu"]["mean_seconds"]
 
     for f in (cpu_out, gpu_out):
