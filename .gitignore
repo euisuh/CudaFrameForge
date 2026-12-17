@@ -2,3 +2,4 @@ venturi_processor
 *.mp4
 __pycache__/
 .DS_Store
+results/
