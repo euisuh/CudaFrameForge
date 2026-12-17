@@ -1,5 +1,7 @@
 # CudaFrameForge
 
+> Early project (2024): course submission for CUDA at Scale for the Enterprise (CUDA + NPP edge detection on video). Kept for reference; not maintained.
+
 [![Static checks](https://github.com/euisuh/CudaFrameForge/actions/workflows/static-checks.yml/badge.svg)](https://github.com/euisuh/CudaFrameForge/actions/workflows/static-checks.yml)
 
 CudaFrameForge is a CUDA C++ video-processing pipeline that applies horizontal
