@@ -34,6 +34,8 @@ jobs:
       - name: Install OpenCV development libraries
         run: |
           apt-get update
-          apt-get install -y build-essential pkg-config libopencv-dev
+          apt-get install -y build-essential pkg-config libopencv-dev python3-opencv python3-numpy
       - name: Compile CUDA without a GPU
         run: make build
+      - name: Check CUDA input and output rejection without a GPU
+        run: PYTHONPATH=tests /usr/bin/python3 -m unittest -v test_video.VideoTests.test_cuda_cli_rejects_manifest_and_playlist_output

@@ -22,16 +22,21 @@ else:
 DEFAULT_BINARY = Path(__file__).resolve().parents[1] / "venturi_processor"
 
 
-def timed(fn, runs, warmup):
+def timed(fn, runs, warmup, *, validate=None):
     # Untimed warm-up runs absorb one-off costs (disk cache, first CUDA/NPP init
     # and JIT) that would otherwise inflate the first timed run and the mean.
     for _ in range(warmup):
         fn()
+        if validate is not None:
+            validate()
     times = []
     for _ in range(runs):
         t0 = time.perf_counter()
         fn()
-        times.append(time.perf_counter() - t0)
+        elapsed = time.perf_counter() - t0
+        if validate is not None:
+            validate()
+        times.append(elapsed)
     return times
 
 
@@ -119,11 +124,13 @@ def benchmark(args):
                 gpu_out.unlink(missing_ok=True)
                 subprocess.run([args.binary.resolve(), source, gpu_out], check=True,
                                stdout=subprocess.DEVNULL)
+
+            def validate_gpu():
                 if not gpu_out.is_file() or not gpu_out.stat().st_size:
                     raise ValueError("Cannot read fresh GPU benchmark output.")
+                video_info(gpu_out, expected)
 
-            result["gpu"] = summarize(timed(run_gpu, args.runs, args.warmup), frames)
-            video_info(gpu_out, expected)
+            result["gpu"] = summarize(timed(run_gpu, args.runs, args.warmup, validate=validate_gpu), frames)
             result["gpu"]["host_devices"] = devices
             result["cpu_over_gpu_time_ratio"] = result["cpu"]["mean_seconds"] / result["gpu"]["mean_seconds"]
             result["gpu"]["mean_absolute_pixel_error"] = mean_absolute_error(cpu_out, gpu_out, frames)

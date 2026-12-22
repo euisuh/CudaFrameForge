@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import cv2
 import numpy as np
 
-from utils.benchmark import DEFAULT_BINARY, benchmark, gpu_inventory
+from utils.benchmark import DEFAULT_BINARY, benchmark, gpu_inventory, mean_absolute_error, timed
 from utils.venturi import edge_detection, scharr_edges, video_info
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,13 +27,14 @@ class VideoTests(unittest.TestCase):
         self.source = self.workdir / "input clip.mp4"
         self.output = self.workdir / "output clip.mp4"
 
-    def write_clip(self):
-        writer = cv2.VideoWriter(str(self.source), cv2.VideoWriter_fourcc(*"mp4v"), FPS, SIZE)
+    def write_clip(self, codec="mp4v", fps=FPS, size=SIZE, frames=1):
+        writer = cv2.VideoWriter(str(self.source), cv2.VideoWriter_fourcc(*codec), fps, size)
         self.assertTrue(writer.isOpened())
         try:
-            frame = np.zeros((SIZE[1], SIZE[0], 3), dtype=np.uint8)
-            frame[1:32, :, 1] = 240
-            writer.write(frame)
+            for index in range(frames):
+                frame = np.zeros((size[1], size[0], 3), dtype=np.uint8)
+                frame[1 + index:32 + index, :, 1] = 240
+                writer.write(frame)
         finally:
             writer.release()
 
@@ -96,6 +97,49 @@ class VideoTests(unittest.TestCase):
             edge_detection(self.source, self.output)
         self.assertEqual(self.output.read_bytes(), b"old output")
 
+    def write_concat_manifest(self):
+        self.source = self.workdir / "clip.mp4"
+        self.write_clip()
+        manifest = self.workdir / "manifest.mp4"
+        manifest.write_text(f"ffconcat version 1.0\nfile '{self.source.name}'\n")
+        return manifest
+
+    def test_concat_manifest_disguised_as_mp4_is_rejected(self):
+        manifest = self.write_concat_manifest()
+        self.output.write_bytes(b"old output")
+        with patch.dict(os.environ, {"OPENCV_FFMPEG_CAPTURE_OPTIONS": "input_format;concat"}):
+            with self.assertRaisesRegex(ValueError, "Cannot read"):
+                edge_detection(manifest, self.output)
+            self.assertEqual(os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"], "input_format;concat")
+        self.assertEqual(self.output.read_bytes(), b"old output")
+
+    @unittest.skipUnless(DEFAULT_BINARY.is_file(), "requires a CUDA build, no GPU needed")
+    def test_cuda_cli_rejects_manifest_and_playlist_output(self):
+        manifest = self.write_concat_manifest()
+        playlist = self.workdir / "output.m3u8"
+        for source, destination, error in (
+            (manifest, self.output, "Failed to open the source video"),
+            (self.source, playlist, "Output path must end in .mp4"),
+        ):
+            with self.subTest(source=source, destination=destination):
+                destination.write_bytes(b"old output")
+                run = subprocess.run([DEFAULT_BINARY, source, destination], capture_output=True,
+                                     text=True, env={**os.environ, "OPENCV_FFMPEG_CAPTURE_OPTIONS": "input_format;concat"})
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn(error, run.stderr)
+                self.assertEqual(destination.read_bytes(), b"old output")
+        self.assertEqual(set(self.workdir.iterdir()), {manifest, self.source, self.output, playlist})
+
+    def test_non_mp4_output_is_rejected_before_opening_input(self):
+        playlist = self.workdir / "output.m3u8"
+        playlist.write_bytes(b"old output")
+        with patch("utils.venturi.open_video") as capture:
+            with self.assertRaisesRegex(ValueError, r"\.mp4"):
+                edge_detection(self.source, playlist)
+            capture.assert_not_called()
+        self.assertEqual(set(self.workdir.iterdir()), {playlist})
+        self.assertEqual(playlist.read_bytes(), b"old output")
+
     def write_truncated_clip(self):
         source = self.workdir / "truncated.avi"
         writer = cv2.VideoWriter(str(source), cv2.VideoWriter_fourcc(*"MJPG"), FPS, SIZE)
@@ -134,6 +178,13 @@ class VideoTests(unittest.TestCase):
                 video_info(self.source)
             capture.assert_not_called()
 
+    def test_opencv_with_broken_capture_options_is_rejected(self):
+        self.source.touch()
+        with patch.object(cv2, "__version__", "4.11.0"), patch("utils.venturi.cv2.VideoCapture") as capture:
+            with self.assertRaisesRegex(ValueError, "OpenCV 4.11 ignores FFmpeg capture options"):
+                video_info(self.source)
+            capture.assert_not_called()
+
     def test_processing_budget_applies_with_unknown_frame_count(self):
         self.source.touch()
         capture = Mock()
@@ -147,6 +198,36 @@ class VideoTests(unittest.TestCase):
                 video_info(self.source)
         self.assertEqual(capture.read.call_count, 2)
         capture.release.assert_called_once()
+
+    def test_odd_dimensions_are_rejected_before_decoding(self):
+        self.source.touch()
+        for width, height in ((95, 64), (96, 63)):
+            with self.subTest(width=width, height=height):
+                capture = Mock()
+                capture.get.side_effect = {
+                    cv2.CAP_PROP_FPS: FPS, cv2.CAP_PROP_FRAME_WIDTH: width,
+                    cv2.CAP_PROP_FRAME_HEIGHT: height,
+                }.get
+                with patch("utils.venturi.cv2.VideoCapture", return_value=capture):
+                    with self.assertRaisesRegex(ValueError, "must be even"):
+                        edge_detection(self.source, self.output)
+                capture.read.assert_not_called()
+                capture.release.assert_called_once()
+        self.assertFalse(self.output.exists())
+
+    def test_corpus_fractional_fps_avi(self):
+        self.source = self.workdir / "fractional fps.avi"
+        size, fps, frames = (94, 62), 30000 / 1001, 3
+        self.write_clip("MJPG", fps, size, frames)
+        edge_detection(self.source, self.output)
+        count, decoded_size, decoded_fps = video_info(self.output)
+        self.assertEqual((count, decoded_size), (frames, size))
+        self.assertAlmostEqual(decoded_fps, fps, delta=0.01)
+        if os.environ.get("VENTURI_TEST_GPU") == "1":
+            gpu_output = self.workdir / "gpu.mp4"
+            subprocess.run([DEFAULT_BINARY, self.source, gpu_output], check=True)
+            video_info(gpu_output, (count, decoded_size, decoded_fps))
+            self.assertLessEqual(mean_absolute_error(self.output, gpu_output, frames), 2)
 
     def test_wrapper_passes_paths_as_literal_arguments(self):
         checkout = self.workdir / "checkout with spaces"
@@ -207,6 +288,41 @@ class VideoTests(unittest.TestCase):
             args.warmup = 1
             with self.assertRaisesRegex(ValueError, "Cannot read fresh GPU benchmark output"):
                 benchmark(args)
+
+    def test_benchmark_rejects_garbage_before_a_later_valid_gpu_run(self):
+        self.write_clip()
+        binary = self.workdir / "processor"
+        binary.write_text(
+            '#!/bin/bash\nmarker="${2%/*}/first-run"\n'
+            'if [[ -e "$marker" ]]; then\n'
+            '  cp -- "${2%/*}/cpu.mp4" "$2"\n'
+            'else\n'
+            '  printf garbage > "$2" && touch "$marker"\n'
+            'fi\n'
+        )
+        binary.chmod(0o755)
+        args = Namespace(input_video=self.source, synthetic=False, workdir=self.workdir,
+                         synthetic_hd=False, binary=binary, runs=2, warmup=0)
+        with patch("utils.benchmark.gpu_inventory", return_value=[{"index": 0}]):
+            for warmup in (0, 1):
+                args.warmup = warmup
+                with self.subTest(warmup=warmup), self.assertRaisesRegex(ValueError, "Cannot read"):
+                    benchmark(args)
+
+    def test_benchmark_validation_runs_outside_timing_interval(self):
+        events = []
+        clock = iter((10, 12, 100, 103))
+
+        def tick():
+            events.append("clock")
+            return next(clock)
+
+        with patch("utils.benchmark.time.perf_counter", side_effect=tick):
+            durations = timed(lambda: events.append("run"), 2, 1,
+                              validate=lambda: events.append("validate"))
+        self.assertEqual(durations, [2, 3])
+        self.assertEqual(events, ["run", "validate", "clock", "run", "clock", "validate",
+                                  "clock", "run", "clock", "validate"])
 
     def test_gpu_inventory_parses_multiple_cards(self):
         probe = subprocess.CompletedProcess([], 0, "0, GPU A, 123.45\n1, GPU B, 123.45\n")

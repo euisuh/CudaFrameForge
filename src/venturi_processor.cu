@@ -8,7 +8,8 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// Keep these limits aligned with utils/venturi.py.
+// Keep the input policy aligned with utils/venturi.py.
+constexpr auto captureOptions = "format_whitelist;mov,avi|protocol_whitelist;file|enable_drefs;0";
 constexpr auto maxBytes = 1024ULL * 1024 * 1024;
 constexpr auto maxSide = 4096;
 constexpr auto maxFramePixels = 4096 * 2160;
@@ -19,6 +20,9 @@ void checkDimensions(double width, double height) {
     if (!(width > 0 && height > 0 && width <= maxSide && height <= maxSide &&
           width * height <= maxFramePixels)) {
         throw std::runtime_error("Video exceeds the frame dimensions limit or has invalid dimensions.");
+    }
+    if (std::fmod(width, 2) != 0 || std::fmod(height, 2) != 0) {
+        throw std::runtime_error("Video width and height must be even for MP4 encoding.");
     }
 }
 
@@ -47,7 +51,7 @@ struct TemporaryOutput {
             throw std::runtime_error("Unable to create a temporary output directory.");
         }
         directory = pattern;
-        video = directory / ("output" + destination.extension().string());
+        video = directory / "output.mp4";
     }
 
     ~TemporaryOutput() {
@@ -84,6 +88,9 @@ void rejectSameFile(const fs::path& source, const fs::path& destination) {
 }
 
 void processVideo(const fs::path& source, const fs::path& destination) {
+    if (destination.extension() != ".mp4") {
+        throw std::runtime_error("Output path must end in .mp4.");
+    }
     if (!fs::is_regular_file(source)) {
         throw std::runtime_error("Input must be a regular local file.");
     }
@@ -92,6 +99,12 @@ void processVideo(const fs::path& source, const fs::path& destination) {
         throw std::runtime_error("Video exceeds the file size limit.");
     }
     rejectSameFile(source, destination);
+    if (cv::getVersionMajor() == 4 && cv::getVersionMinor() == 11) {
+        throw std::runtime_error("OpenCV 4.11 ignores FFmpeg capture options. Use OpenCV 4.12 or newer.");
+    }
+    if (setenv("OPENCV_FFMPEG_CAPTURE_OPTIONS", captureOptions, 1) != 0) {
+        throw std::runtime_error("Unable to configure FFmpeg input restrictions.");
+    }
     cv::VideoCapture capture(localSource.string(), cv::CAP_FFMPEG,
                              {cv::CAP_PROP_OPEN_TIMEOUT_MSEC, 10000,
                               cv::CAP_PROP_READ_TIMEOUT_MSEC, 10000});
@@ -140,7 +153,7 @@ void processVideo(const fs::path& source, const fs::path& destination) {
     writer.release();
     capture.release();
 
-    cv::VideoCapture encoded(temporary.video.string());
+    cv::VideoCapture encoded(temporary.video.string(), cv::CAP_FFMPEG);
     const double encodedFps = encoded.get(cv::CAP_PROP_FPS);
     if (!encoded.isOpened() || !std::isfinite(encodedFps) || std::abs(encodedFps - fps) > 0.01) {
         throw std::runtime_error("Output video is unreadable or has an unexpected frame rate.");

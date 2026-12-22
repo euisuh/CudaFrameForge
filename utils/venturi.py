@@ -5,6 +5,7 @@ import math
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Lock
 
 import cv2
 
@@ -13,6 +14,8 @@ MAX_SIDE = 4096
 MAX_FRAME_PIXELS = 4096 * 2160
 MAX_FRAMES = 18_000
 MAX_TOTAL_PIXELS = 10_000_000_000
+CAPTURE_OPTIONS = "format_whitelist;mov,avi|protocol_whitelist;file|enable_drefs;0"
+_capture_lock = Lock()
 
 
 def reject_same_file(source, destination):
@@ -33,9 +36,22 @@ def open_video(path):
         raise ValueError(f"Cannot read video; input must be a regular local file: {path}")
     if path.stat().st_size > MAX_BYTES:
         raise ValueError(f"Video exceeds the file size limit: {path}")
-    capture = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG, [
-        cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 10_000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 10_000,
-    ])
+    if cv2.__version__.startswith("4.11."):
+        raise ValueError("OpenCV 4.11 ignores FFmpeg capture options. Use OpenCV 4.12 or newer.")
+    # OpenCV only accepts FFmpeg demuxer options through the process environment.
+    options_key = "OPENCV_FFMPEG_CAPTURE_OPTIONS"
+    with _capture_lock:
+        previous = os.environ.get(options_key)
+        os.environ[options_key] = CAPTURE_OPTIONS
+        try:
+            capture = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG, [
+                cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 10_000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 10_000,
+            ])
+        finally:
+            if previous is None:
+                del os.environ[options_key]
+            else:
+                os.environ[options_key] = previous
     try:
         fps = capture.get(cv2.CAP_PROP_FPS)
         if not capture.isOpened() or not math.isfinite(fps) or fps <= 0:
@@ -54,6 +70,8 @@ def open_video(path):
 def check_dimensions(width, height):
     if not (0 < width <= MAX_SIDE and 0 < height <= MAX_SIDE and width * height <= MAX_FRAME_PIXELS):
         raise ValueError("Video exceeds the frame dimensions limit or has invalid dimensions.")
+    if width % 2 or height % 2:
+        raise ValueError("Video width and height must be even for MP4 encoding.")
 
 
 def read_frames(capture, declared, path):
@@ -91,9 +109,11 @@ def video_info(path, expected=None):
 
 def edge_detection(input_video_path, output_video_path):
     source, destination = Path(input_video_path), Path(output_video_path)
+    if destination.suffix != ".mp4":
+        raise ValueError("Output path must end in .mp4.")
     reject_same_file(source, destination)
     with TemporaryDirectory(prefix=".venturi-", dir=destination.parent) as directory:
-        temporary = Path(directory) / ("output" + destination.suffix)
+        temporary = Path(directory) / "output.mp4"
         with open_video(source) as (fps, frames):
             first = next(frames)
             size = first.shape[1::-1]

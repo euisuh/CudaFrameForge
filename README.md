@@ -91,8 +91,18 @@ The output contains video frames only. `make clean` removes the executable.
 The wrapper locates the executable beside itself and resolves relative video
 paths from the caller's working directory.
 
-The processors require regular local files and use OpenCV's FFmpeg backend
-with 10-second open and read timeouts. Inputs are capped at 1 GiB, 4,096 pixels
+The processors use OpenCV's FFmpeg backend with 10-second open and read
+timeouts. Inputs must be regular local files in the MOV/MP4 family or AVI.
+FFmpeg checks the detected container, so playlist and concat manifests are
+rejected even when renamed. External MOV tracks are disabled. Output paths
+must end in `.mp4` and video dimensions must be even.
+[FFmpeg demuxer options](https://ffmpeg.org/ffmpeg-formats.html)
+
+The OpenCV FFmpeg backend must support `OPENCV_FFMPEG_CAPTURE_OPTIONS`.
+OpenCV 4.11 ignores that setting, so both processors reject that release.
+[OpenCV 4.11 FFmpeg implementation](https://github.com/opencv/opencv/blob/4.11.0/modules/videoio/src/cap_ffmpeg_impl.hpp#L1063-L1076)
+
+Inputs are capped at 1 GiB, 4,096 pixels
 per side, 4,096 × 2,160 pixels per frame, 18,000 frames, and 10 billion decoded
 pixels. An early end before a positive whole-number frame count reported by the
 backend fails the run and preserves any existing destination. Frame counts can
@@ -105,7 +115,7 @@ allocations and container handling remain the responsibility of FFmpeg.
 Install the Python dependencies and run the standard clip or provide your own:
 
 ```bash
-python3 -m pip install opencv-python-headless numpy
+python3 -m pip install 'opencv-python-headless>=4.12,<5' numpy
 python3 utils/benchmark.py --synthetic --runs 3
 python3 utils/benchmark.py --synthetic-hd --runs 5
 python3 utils/benchmark.py "/path/to/input clip.mp4" --runs 3
@@ -125,7 +135,9 @@ the CPU/GPU wall-clock ratio and decoded pixel mean absolute error
 Timing includes decode, encode and output validation, plus process launch and
 CUDA initialization for each GPU run. By default each backend gets one untimed
 warm-up. Output videos live in a private temporary directory per invocation.
-Each GPU run starts without a previous output and must create a nonempty file.
+Each GPU run starts without a previous output. After the process exits, the
+harness decodes its output and checks frame count, dimensions and FPS outside
+the timed interval. The pixel comparison uses the final CPU and GPU outputs.
 The default executable is the build in this checkout. Use `--binary` to select
 a different build explicitly.
 
@@ -149,6 +161,27 @@ VENTURI_TEST_GPU=1 VENTURI_TEST_MEMCHECK=1 make test
 The last command runs the GPU test under Compute Sanitizer and fails on a
 reported memory error. CI runs the CPU tests and compiles in CUDA 12.8 and 13.0
 containers without GPU access.
+
+### Video robustness corpus
+
+The tests generate the corpus in temporary directories. No media downloads
+are needed.
+
+| Case | Expected result |
+| --- | --- |
+| Concat manifest named `manifest.mp4` | Reject and preserve the destination |
+| MJPEG AVI cut after its first frame | Reject with the decoded and declared counts |
+| Three-frame 94 × 62 MJPEG AVI at 30000/1001 FPS | Preserve count, dimensions and FPS within 0.01 FPS |
+
+Run `make test` for the CPU cases. With CUDA built, the CLI rejection tests
+also run without a GPU. Set `VENTURI_TEST_GPU=1` to compare decoded CPU and
+CUDA output for the fractional-FPS clip using a green-channel mean absolute
+error limit of 2 on the 0–255 scale.
+
+To contribute a case, add a small deterministic generator in
+[`tests/test_video.py`](tests/test_video.py), document its expected result
+here, and assert destination preservation for rejected inputs. For accepted
+clips, check decoded metadata and use the CUDA opt-in for pixel comparisons.
 
 ## Project structure
 
