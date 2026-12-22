@@ -6,4 +6,5 @@ if [[ $# -ne 2 ]]; then
   exit 2
 fi
 
-make run ARGS="$1 $2"
+repo_dir=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+exec "$repo_dir/venturi_processor" "$1" "$2"

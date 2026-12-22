@@ -1,4 +1,4 @@
-name: Static checks
+name: Build and tests
 
 on:
   push:
@@ -11,10 +11,34 @@ jobs:
   smoke:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Check helper scripts
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install CPU test dependencies
         run: |
-          bash -n run.sh
-          python -m compileall -q utils
+          sudo apt-get update
+          sudo apt-get install -y python3-opencv python3-numpy shellcheck
+      - name: Check helper scripts
+        run: make lint
       - name: Check CUDA build recipe
         run: make -n build CXXFLAGS= LDFLAGS=
+      - name: Run CPU tests
+        run: PATH=/usr/bin:$PATH make test
+
+  cuda-build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        image: [12.8.1-devel-ubuntu24.04, 13.0.3-devel-ubuntu24.04]
+    container: nvidia/cuda:${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install OpenCV development libraries
+        run: |
+          apt-get update
+          apt-get install -y build-essential pkg-config libopencv-dev python3-opencv python3-numpy
+      - name: Compile CUDA without a GPU
+        run: make build
+      - name: Check CUDA input and output rejection without a GPU
+        run: |
+          PYTHONPATH=tests /usr/bin/python3 -m unittest -v \
+            test_video.VideoTests.test_cuda_cli_rejects_manifest_and_playlist_output \
+            test_video.VideoTests.test_cuda_cli_checks_open_file_type_and_size

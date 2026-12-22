@@ -1,13 +1,13 @@
 # CudaFrameForge
 
-> Early project (2024): course submission for CUDA at Scale for the Enterprise (CUDA + NPP edge detection on video). Kept for reference; not maintained.
+> Early project (2024): course submission for CUDA at Scale for the Enterprise (CUDA + NPP edge detection on video). Kept for reference.
 
-[![Static checks](https://github.com/euisuh/CudaFrameForge/actions/workflows/static-checks.yml/badge.svg)](https://github.com/euisuh/CudaFrameForge/actions/workflows/static-checks.yml)
+[![Build and tests](https://github.com/euisuh/CudaFrameForge/actions/workflows/static-checks.yml/badge.svg)](https://github.com/euisuh/CudaFrameForge/actions/workflows/static-checks.yml)
 
 CudaFrameForge is a CUDA C++ video-processing pipeline that applies horizontal
 Scharr edge detection to video frames. It combines OpenCV for video I/O with the
 CUDA Runtime API and NVIDIA Performance Primitives (NPP) for GPU memory
-management, channel extraction, and filtering.
+management and filtering.
 
 Euisuh Jeong built this project as a submission for the *CUDA at Scale for the
 Enterprise* course. The repository demonstrates practical computer-vision
@@ -20,8 +20,7 @@ video encoding.
 | --- | --- |
 | [![Input video excerpt](data/input.gif)](https://youtu.be/3P1CnWI62Ik) | [![Scharr edge output](data/output.gif)](https://youtu.be/Grudv6hwyBQ) |
 
-The output highlights horizontal intensity changes from the input frame's green
-channel. Full videos: [input](https://youtu.be/3P1CnWI62Ik) and
+The output highlights horizontal edges in the input frame's green channel. Full videos: [input](https://youtu.be/3P1CnWI62Ik) and
 [output](https://youtu.be/Grudv6hwyBQ).
 
 The repository history contains several earlier versions of the demo GIFs, so a full clone is much larger than the checkout (about 120 MB on GitHub versus about 18 MB of current GIFs); `--depth 1` avoids it.
@@ -35,28 +34,30 @@ provided but has not been run on a GPU, so there are no recorded results.
 Input video
     │
     ▼
-OpenCV VideoCapture ──► BGR frame converted to 32-bit float
+OpenCV VideoCapture ──► green channel converted to 32-bit float
     │
     ▼
 cudaMallocPitch + cudaMemcpy2D ──► pitched GPU buffer
     │
     ▼
-NPP C3→C1 copy ──► green channel ──► horizontal Scharr filter
+NPP horizontal Scharr filter with replicated borders
     │
     ▼
-cudaMemcpy2D ──► 8-bit grayscale ──► OpenCV VideoWriter
+cudaMemcpy2D ──► absolute magnitude clipped to 8 bits ──► OpenCV VideoWriter
 ```
 
-Each frame is decoded on the CPU, copied to pitched device memory, processed
-with `nppiCopy_32f_C3C1R` and `nppiFilterScharrHoriz_32f_C1R`, copied back, and
-encoded as an MP4V video frame.
+The processor reuses two pitched GPU buffers across frames. CUDA uses an
+application-managed NPP stream context and the border-aware Scharr API. The CPU
+reference uses the same y-axis derivative, replicated borders and saturating
+absolute-value conversion.
+[NVIDIA NPP filter documentation](https://docs.nvidia.com/cuda/npp/image_filtering_functions.html#filterscharrhorizborder)
 
 ## Requirements
 
 - NVIDIA GPU with a CUDA-capable driver
-- CUDA Toolkit with `nvcc` and NPP
+- CUDA Toolkit with `nvcc` and NPP (CI build matrix targets 12.8 and 13.0)
 - OpenCV 4 development libraries discoverable through `pkg-config`
-- GNU Make and a C++14-compatible CUDA toolchain
+- GNU Make and a C++17-compatible Linux CUDA toolchain
 
 Example package setup on Ubuntu (CUDA Toolkit installation varies by GPU,
 driver, and distribution):
@@ -76,38 +77,118 @@ cd CudaFrameForge
 make build
 ```
 
-Process any local video:
+Process a local video:
 
 ```bash
-./venturi_processor /path/to/input.mp4 /path/to/output.mp4
+./run.sh "/path/to/input clip.mp4" "/path/to/output clip.mp4"
 ```
 
-Equivalent Make and wrapper commands:
+You can invoke `./venturi_processor` with the same two paths. Both CUDA and CPU
+processors write grayscale MP4V at the input dimensions and frame rate. They
+reject input/output aliases, including symbolic and hard links, and atomically
+replace the destination only after decoding and validating the completed video.
+Published videos have owner-only read and write permissions (`0600`).
+The output contains video frames only. `make clean` removes the executable.
+The wrapper locates the executable beside itself and resolves relative video
+paths from the caller's working directory.
 
-```bash
-make run ARGS="/path/to/input.mp4 /path/to/output.mp4"
-./run.sh /path/to/input.mp4 /path/to/output.mp4
-```
+The processors use OpenCV's FFmpeg backend with 10-second open and read
+timeouts. Inputs must be regular local files in the MOV/MP4 family or AVI.
+Both processors validate the opened file descriptor and pass its path to
+FFmpeg (`/proc/self/fd` on Linux and `/dev/fd` for the Python reference on
+macOS). Replacing the input pathname during processing leaves the decoder
+reading the same file.
+FFmpeg checks the detected container, so playlist and concat manifests are
+rejected even when renamed. External MOV tracks are disabled. Output paths
+must end in `.mp4` and video dimensions must be even.
+[FFmpeg demuxer options](https://ffmpeg.org/ffmpeg-formats.html)
 
-Expected console output begins with:
+The OpenCV FFmpeg backend must support `OPENCV_FFMPEG_CAPTURE_OPTIONS`.
+OpenCV 4.11 ignores that setting, so both processors reject that release.
+[OpenCV 4.11 FFmpeg implementation](https://github.com/opencv/opencv/blob/4.11.0/modules/videoio/src/cap_ffmpeg_impl.hpp#L1063-L1076)
 
-```text
-Initializing Video Processing by Venturi Systems
-Enhancing Frame: 0
-Enhancing Frame: 1
-```
-
-The destination is an MP4V-encoded grayscale video with the source dimensions
-and frame rate. Run `make clean` to remove the compiled executable.
+Inputs are capped at 1 GiB, 4,096 pixels
+per side, 4,096 × 2,160 pixels per frame, 18,000 frames, and 10 billion decoded
+pixels. An early end before a positive whole-number frame count reported by the
+backend fails the run and preserves any existing destination. Frame counts can
+be estimates. With an unavailable count, OpenCV may report a decode failure as
+the end of a file. These limits bound application processing, while decoder
+allocations and container handling remain the responsibility of FFmpeg.
 
 ## Benchmark
 
+Install the Python dependencies and run the standard clip or provide your own:
+
 ```bash
-make build
-python utils/benchmark.py /path/to/input.mp4 --runs 3
+python3 -m pip install 'opencv-python-headless>=4.12,<5' numpy
+python3 utils/benchmark.py --synthetic --runs 3
+python3 utils/benchmark.py --synthetic-hd --runs 5
+python3 utils/benchmark.py "/path/to/input clip.mp4" --runs 3
 ```
 
-`utils/benchmark.py` times the CPU reference (`utils/venturi.py`) and, if `./venturi_processor` and an NVIDIA GPU are present, the CUDA binary, then writes `results/benchmark.json` (per-run seconds, mean, frames per second, and the CPU/GPU time ratio). Without a GPU or binary the GPU entry is recorded as skipped. Requires `opencv-python` and `numpy`. Times are end to end, including video decode and encode (and, for the GPU binary, process start and CUDA context creation; one untimed warm-up run is done first, see `--warmup`), and the two implementations differ (CPU: grayscale Scharr; GPU: green-channel Scharr), so the ratio compares the pipelines, not just the filter. The results file is generated by the script and is not committed.
+`--synthetic` generates **moving-green-band-v1**, a 48-frame, 320 × 180 clip at
+24 FPS. The band exercises both edge polarities and touches the image borders.
+The pattern is fixed, and encoded bytes can vary with the local codec.
+`--synthetic-hd` generates **moving-green-band-1080p-v1**, the same pattern
+scaled to 1,920 × 1,080 with the same frame count and frame rate.
+
+The JSON report at `results/benchmark.json` records machine and OpenCV versions,
+source dimensions and FPS, per-run seconds, mean seconds and throughput.
+With a built binary and an NVIDIA GPU visible to `nvidia-smi`, it also records
+the CPU/GPU wall-clock ratio and decoded pixel mean absolute error
+(green channel, 0–255, where zero means the decoded outputs match).
+Timing includes decode, encode and output validation, plus process launch and
+CUDA initialization for each GPU run. By default each backend gets one untimed
+warm-up. Output videos live in a private temporary directory per invocation.
+Each GPU run starts without a previous output. After the process exits, the
+harness decodes its output and checks frame count, dimensions and FPS outside
+the timed interval. The pixel comparison uses the final CPU and GPU outputs.
+The default executable is the build in this checkout. Use `--binary` to select
+a different build explicitly.
+
+For cross-GPU comparisons, choose the same reference clip, run count, warm-up
+count and repo revision. On multi-GPU hosts, select one card with
+`CUDA_VISIBLE_DEVICES`. The GPU report lists host GPU models and driver
+versions from `nvidia-smi`. Share the JSON from `--out` alongside the selected
+GPU, repo revision and CUDA Toolkit version. Compare decoded pixel error
+alongside throughput.
+
+## Checks
+
+```bash
+make lint                          # Bash syntax, ShellCheck, Python compilation
+make test                          # CPU tests and synthetic benchmark smoke test
+make build                         # requires CUDA Toolkit and OpenCV development libraries
+VENTURI_TEST_GPU=1 make test       # also compares CUDA and CPU frames
+VENTURI_TEST_GPU=1 VENTURI_TEST_MEMCHECK=1 make test
+```
+
+The last command runs the GPU test under Compute Sanitizer and fails on a
+reported memory error. CI runs the CPU tests and compiles in CUDA 12.8 and 13.0
+containers without GPU access.
+
+### Video robustness corpus
+
+The tests generate the corpus in temporary directories. No media downloads
+are needed.
+
+| Case | Expected result |
+| --- | --- |
+| Concat manifest named `manifest.mp4` | Reject and preserve the destination |
+| MJPEG AVI cut after its first frame | Reject with the decoded and declared counts |
+| Three-frame 94 × 62 MJPEG AVI at 30000/1001 FPS | Preserve count, dimensions and FPS within 0.01 FPS |
+| Four-frame 98 × 66 lossless FFV1 AVI with a low-contrast moving band | Preserve metadata and detect both edge polarities below saturation |
+| FIFO and sparse file over 1 GiB | Reject before decoding and preserve the destination |
+
+Run `make test` for the CPU cases. With CUDA built, the CLI rejection tests
+also run without a GPU. Set `VENTURI_TEST_GPU=1` to compare decoded CPU and
+CUDA output for the fractional-FPS and low-contrast clips using a
+green-channel mean absolute error limit of 2 on the 0–255 scale.
+
+To contribute a case, add a small deterministic generator in
+[`tests/test_video.py`](tests/test_video.py), document its expected result
+here, and assert destination preservation for rejected inputs. For accepted
+clips, check decoded metadata and use the CUDA opt-in for pixel comparisons.
 
 ## Project structure
 
@@ -136,17 +217,10 @@ utilities in this repository.
 
 ## Limitations
 
-- CUDA/NPP processing requires NVIDIA hardware and is not exercised by the
-  GPU-free GitHub Actions check.
-- GPU buffers are allocated and freed per frame; the implementation favors clarity over
-  allocation reuse and asynchronous execution.
-- The filter uses only the green channel and horizontal Scharr response; it
-  does not combine horizontal and vertical gradients.
+- CUDA runtime tests require NVIDIA hardware.
+- The filter operates on the green channel and detects horizontal edges.
 - Output depends on local MP4V codec support.
-- CUDA and NPP calls are wrapped in status checks (`CUDA_CHECK` / `NPP_CHECK` in `src/venturi_processor.h`); a failure prints the file and line and exits non-zero. These checks have not been compiled or run on a GPU yet.
-- Demo GIFs are illustrative; they are not benchmark artifacts.
-- `nppiFilterScharrHoriz_32f_C1R` is called on the full frame without a border
-  variant, so the outermost pixel ring reads past the ROI.
+- Demo GIFs predate the current filter pipeline.
 - `utils/compress.py` and `utils/createGif.py` have the demo video paths
   hard-coded; edit them before running. The source videos are not in the repo.
 
