@@ -6,4 +6,4 @@ if [[ $# -ne 2 ]]; then
   exit 2
 fi
 
-make run ARGS="$1 $2"
+exec ./venturi_processor "$1" "$2"

@@ -1,13 +1,13 @@
 # CudaFrameForge
 
-> Early project (2024): course submission for CUDA at Scale for the Enterprise (CUDA + NPP edge detection on video). Kept for reference; not maintained.
+> Early project (2024): course submission for CUDA at Scale for the Enterprise (CUDA + NPP edge detection on video). Kept for reference.
 
-[![Static checks](https://github.com/euisuh/CudaFrameForge/actions/workflows/static-checks.yml/badge.svg)](https://github.com/euisuh/CudaFrameForge/actions/workflows/static-checks.yml)
+[![Build and tests](https://github.com/euisuh/CudaFrameForge/actions/workflows/static-checks.yml/badge.svg)](https://github.com/euisuh/CudaFrameForge/actions/workflows/static-checks.yml)
 
 CudaFrameForge is a CUDA C++ video-processing pipeline that applies horizontal
 Scharr edge detection to video frames. It combines OpenCV for video I/O with the
 CUDA Runtime API and NVIDIA Performance Primitives (NPP) for GPU memory
-management, channel extraction, and filtering.
+management and filtering.
 
 Euisuh Jeong built this project as a submission for the *CUDA at Scale for the
 Enterprise* course. The repository demonstrates practical computer-vision
@@ -20,8 +20,7 @@ video encoding.
 | --- | --- |
 | [![Input video excerpt](data/input.gif)](https://youtu.be/3P1CnWI62Ik) | [![Scharr edge output](data/output.gif)](https://youtu.be/Grudv6hwyBQ) |
 
-The output highlights horizontal intensity changes from the input frame's green
-channel. Full videos: [input](https://youtu.be/3P1CnWI62Ik) and
+The output highlights horizontal edges in the input frame's green channel. Full videos: [input](https://youtu.be/3P1CnWI62Ik) and
 [output](https://youtu.be/Grudv6hwyBQ).
 
 The repository history contains several earlier versions of the demo GIFs, so a full clone is much larger than the checkout (about 120 MB on GitHub versus about 18 MB of current GIFs); `--depth 1` avoids it.
@@ -35,28 +34,30 @@ provided but has not been run on a GPU, so there are no recorded results.
 Input video
     │
     ▼
-OpenCV VideoCapture ──► BGR frame converted to 32-bit float
+OpenCV VideoCapture ──► green channel converted to 32-bit float
     │
     ▼
 cudaMallocPitch + cudaMemcpy2D ──► pitched GPU buffer
     │
     ▼
-NPP C3→C1 copy ──► green channel ──► horizontal Scharr filter
+NPP horizontal Scharr filter with replicated borders
     │
     ▼
-cudaMemcpy2D ──► 8-bit grayscale ──► OpenCV VideoWriter
+cudaMemcpy2D ──► absolute magnitude clipped to 8 bits ──► OpenCV VideoWriter
 ```
 
-Each frame is decoded on the CPU, copied to pitched device memory, processed
-with `nppiCopy_32f_C3C1R` and `nppiFilterScharrHoriz_32f_C1R`, copied back, and
-encoded as an MP4V video frame.
+The processor reuses two pitched GPU buffers across frames. CUDA uses an
+application-managed NPP stream context and the border-aware Scharr API. The CPU
+reference uses the same y-axis derivative, replicated borders and saturating
+absolute-value conversion.
+[NVIDIA NPP filter documentation](https://docs.nvidia.com/cuda/npp/image_filtering_functions.html#filterscharrhorizborder)
 
 ## Requirements
 
 - NVIDIA GPU with a CUDA-capable driver
-- CUDA Toolkit with `nvcc` and NPP
+- CUDA Toolkit with `nvcc` and NPP (CI build matrix targets 12.8 and 13.0)
 - OpenCV 4 development libraries discoverable through `pkg-config`
-- GNU Make and a C++14-compatible CUDA toolchain
+- GNU Make and a C++17-compatible Linux CUDA toolchain
 
 Example package setup on Ubuntu (CUDA Toolkit installation varies by GPU,
 driver, and distribution):
@@ -76,38 +77,54 @@ cd CudaFrameForge
 make build
 ```
 
-Process any local video:
+Process a local video from the repository root:
 
 ```bash
-./venturi_processor /path/to/input.mp4 /path/to/output.mp4
+./run.sh "/path/to/input clip.mp4" "/path/to/output clip.mp4"
 ```
 
-Equivalent Make and wrapper commands:
-
-```bash
-make run ARGS="/path/to/input.mp4 /path/to/output.mp4"
-./run.sh /path/to/input.mp4 /path/to/output.mp4
-```
-
-Expected console output begins with:
-
-```text
-Initializing Video Processing by Venturi Systems
-Enhancing Frame: 0
-Enhancing Frame: 1
-```
-
-The destination is an MP4V-encoded grayscale video with the source dimensions
-and frame rate. Run `make clean` to remove the compiled executable.
+You can invoke `./venturi_processor` with the same two paths. Both CUDA and CPU
+processors write grayscale MP4V at the input dimensions and frame rate. They
+reject input/output aliases, including symbolic and hard links, and atomically
+replace the destination only after decoding and validating the completed video.
+The output contains video frames only. `make clean` removes the executable.
 
 ## Benchmark
 
+Install the Python dependencies and run the standard clip or provide your own:
+
 ```bash
-make build
-python utils/benchmark.py /path/to/input.mp4 --runs 3
+python3 -m pip install opencv-python-headless numpy
+python3 utils/benchmark.py --synthetic --runs 3
+python3 utils/benchmark.py "/path/to/input clip.mp4" --runs 3
 ```
 
-`utils/benchmark.py` times the CPU reference (`utils/venturi.py`) and, if `./venturi_processor` and an NVIDIA GPU are present, the CUDA binary, then writes `results/benchmark.json` (per-run seconds, mean, frames per second, and the CPU/GPU time ratio). Without a GPU or binary the GPU entry is recorded as skipped. Requires `opencv-python` and `numpy`. Times are end to end, including video decode and encode (and, for the GPU binary, process start and CUDA context creation; one untimed warm-up run is done first, see `--warmup`), and the two implementations differ (CPU: grayscale Scharr; GPU: green-channel Scharr), so the ratio compares the pipelines, not just the filter. The results file is generated by the script and is not committed.
+`--synthetic` generates **moving-green-band-v1**, a 48-frame, 320 × 180 clip at
+24 FPS. The band exercises both edge polarities and touches the image borders.
+The pattern is fixed, and encoded bytes can vary with the local codec.
+
+The JSON report at `results/benchmark.json` records machine and OpenCV versions,
+source dimensions and FPS, per-run seconds, mean seconds and throughput.
+With a built binary and an NVIDIA GPU visible to `nvidia-smi`, it also records
+the CPU/GPU wall-clock ratio and decoded pixel mean absolute error
+(green channel, 0–255, where zero means the decoded outputs match).
+Timing includes decode, encode and output validation, plus process launch and
+CUDA initialization for each GPU run. By default each backend gets one untimed
+warm-up. Output videos live in a private temporary directory per invocation.
+
+## Checks
+
+```bash
+make lint                          # Bash syntax, ShellCheck, Python compilation
+make test                          # CPU tests and synthetic benchmark smoke test
+make build                         # requires CUDA Toolkit and OpenCV development libraries
+VENTURI_TEST_GPU=1 make test       # also compares CUDA and CPU frames
+VENTURI_TEST_GPU=1 VENTURI_TEST_MEMCHECK=1 make test
+```
+
+The last command runs the GPU test under Compute Sanitizer and fails on a
+reported memory error. CI runs the CPU tests and compiles in CUDA 12.8 and 13.0
+containers without GPU access.
 
 ## Project structure
 
@@ -136,17 +153,10 @@ utilities in this repository.
 
 ## Limitations
 
-- CUDA/NPP processing requires NVIDIA hardware and is not exercised by the
-  GPU-free GitHub Actions check.
-- GPU buffers are allocated and freed per frame; the implementation favors clarity over
-  allocation reuse and asynchronous execution.
-- The filter uses only the green channel and horizontal Scharr response; it
-  does not combine horizontal and vertical gradients.
+- CUDA runtime tests require NVIDIA hardware.
+- The filter operates on the green channel and detects horizontal edges.
 - Output depends on local MP4V codec support.
-- CUDA and NPP calls are wrapped in status checks (`CUDA_CHECK` / `NPP_CHECK` in `src/venturi_processor.h`); a failure prints the file and line and exits non-zero. These checks have not been compiled or run on a GPU yet.
-- Demo GIFs are illustrative; they are not benchmark artifacts.
-- `nppiFilterScharrHoriz_32f_C1R` is called on the full frame without a border
-  variant, so the outermost pixel ring reads past the ROI.
+- Demo GIFs predate the current filter pipeline.
 - `utils/compress.py` and `utils/createGif.py` have the demo video paths
   hard-coded; edit them before running. The source videos are not in the repo.
 

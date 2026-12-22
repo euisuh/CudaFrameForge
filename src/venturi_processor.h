@@ -28,22 +28,16 @@
         }                                                                       \
     } while (0)
 
-// Owns one device allocation. The destructor frees it if a check above threw
-// before release(), so an error mid-frame does not leak GPU memory.
 struct DeviceBuffer {
     Npp32f* ptr = nullptr;
+    size_t pitch = 0;
 
-    DeviceBuffer() = default;
+    DeviceBuffer(size_t rowBytes, int rows) {
+        CUDA_CHECK(cudaMallocPitch(&ptr, &pitch, rowBytes, rows));
+    }
     DeviceBuffer(const DeviceBuffer&) = delete;
     DeviceBuffer& operator=(const DeviceBuffer&) = delete;
     ~DeviceBuffer() {
-        if (ptr) cudaFree(ptr);  // destructor cannot throw; release() reports errors
-    }
-
-    // Checked free on the normal path.
-    void release() {
-        Npp32f* p = ptr;
-        ptr = nullptr;
-        CUDA_CHECK(cudaFree(p));
+        cudaFree(ptr);
     }
 };

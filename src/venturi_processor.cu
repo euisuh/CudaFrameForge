@@ -1,85 +1,140 @@
 #include "venturi_processor.h"
 
-void enhanceVideoFrame(cv::Mat &inputMat, cv::VideoWriter &videoStream) {
-    int matType = inputMat.type();
-    int matStep = inputMat.step;
-    inputMat.convertTo(inputMat, CV_32FC3);
-    DeviceBuffer gpuInputMat, gpuProcessedResult, gpuGreenFilterOutput;
-    size_t stride;
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
 
-    // Memory allocation on GPU and transfer of input matrix
-    CUDA_CHECK(cudaMallocPitch(&gpuInputMat.ptr, &stride, 3 * inputMat.cols * sizeof(Npp32f), inputMat.rows));
-    CUDA_CHECK(cudaMemcpy2D(gpuInputMat.ptr, stride, inputMat.ptr(), inputMat.step, 3 * inputMat.cols * sizeof(Npp32f), inputMat.rows, cudaMemcpyHostToDevice));
+namespace fs = std::filesystem;
 
-    // Set up buffers for channel separation
-    size_t filterStride;
-    CUDA_CHECK(cudaMallocPitch(&gpuProcessedResult.ptr, &filterStride, inputMat.cols * sizeof(Npp32f), inputMat.rows));
-    CUDA_CHECK(cudaMallocPitch(&gpuGreenFilterOutput.ptr, &filterStride, inputMat.cols * sizeof(Npp32f), inputMat.rows));
+namespace {
 
-    NppiSize roi;
-    roi.width = inputMat.cols;
-    roi.height = inputMat.rows;
-
-    // Channel isolation (green)
-    NPP_CHECK(nppiCopy_32f_C3C1R(gpuInputMat.ptr + 1, stride, gpuGreenFilterOutput.ptr, filterStride, roi));
-
-    // Apply Scharr horizontal filter for edge detection
-    NPP_CHECK(nppiFilterScharrHoriz_32f_C1R(gpuGreenFilterOutput.ptr, filterStride, gpuProcessedResult.ptr, filterStride, roi));
-
-    // Prepare the matrix for final output
-    cv::Mat channelMat(inputMat.rows, inputMat.cols, CV_32FC1);
-    cv::Mat grayMat(inputMat.rows, inputMat.cols, matType);
-
-    CUDA_CHECK(cudaMemcpy2D(channelMat.ptr(), channelMat.step, gpuProcessedResult.ptr, filterStride, inputMat.cols * sizeof(Npp32f), inputMat.rows, cudaMemcpyDeviceToHost));
-    channelMat.convertTo(channelMat, CV_8UC1);
-    cv::cvtColor(channelMat, grayMat, cv::COLOR_GRAY2BGR);
-
-    // Output the frame into the video stream
-    videoStream.write(grayMat);
-
-    // Release GPU resources
-    gpuInputMat.release();
-    gpuProcessedResult.release();
-    gpuGreenFilterOutput.release();
+NppStreamContext defaultStreamContext() {
+    NppStreamContext context{};
+    cudaDeviceProp device{};
+    CUDA_CHECK(cudaGetDevice(&context.nCudaDeviceId));
+    CUDA_CHECK(cudaGetDeviceProperties(&device, context.nCudaDeviceId));
+    context.nMultiProcessorCount = device.multiProcessorCount;
+    context.nMaxThreadsPerMultiProcessor = device.maxThreadsPerMultiProcessor;
+    context.nMaxThreadsPerBlock = device.maxThreadsPerBlock;
+    context.nSharedMemPerBlock = device.sharedMemPerBlock;
+    context.nCudaDevAttrComputeCapabilityMajor = device.major;
+    context.nCudaDevAttrComputeCapabilityMinor = device.minor;
+    context.nStreamFlags = cudaStreamDefault;
+    return context;
 }
 
-__host__ int main(int argc, char** argv) {
-    std::cout << "Initializing Video Processing by Venturi Systems\n";
+struct TemporaryOutput {
+    fs::path directory;
+    fs::path video;
 
-    if (argc != 3) {
-        std::cerr << "Error: Expected two arguments, received " << argc - 1 << ". Please provide a source and destination video path.\n";
-        return EXIT_FAILURE;
-    }
-
-    cv::VideoCapture captureDevice(argv[1]);
-    if (!captureDevice.isOpened()) {
-        std::cerr << "Failed to open the source video file.\n";
-        return EXIT_FAILURE;
-    }
-
-    int captureWidth = static_cast<int>(captureDevice.get(cv::CAP_PROP_FRAME_WIDTH));
-    int captureHeight = static_cast<int>(captureDevice.get(cv::CAP_PROP_FRAME_HEIGHT));
-    double frameRate = captureDevice.get(cv::CAP_PROP_FPS);
-
-    cv::VideoWriter outputStream(argv[2], cv::VideoWriter::fourcc('M', 'P', '4', 'V'), frameRate, cv::Size(captureWidth, captureHeight));
-    if (!outputStream.isOpened()) {
-        std::cerr << "Unable to create the output video file with the specified codec.\n";
-        return EXIT_FAILURE;
-    }
-
-    cv::Mat frameBuffer;
-    int frameCount = 0;
-    while (captureDevice.read(frameBuffer)) {
-        std::cout << "Enhancing Frame: " << frameCount << "\n";
-        frameCount++;
-
-        try {
-            enhanceVideoFrame(frameBuffer, outputStream);
-        } catch (const std::exception& e) {
-            std::cerr << e.what() << "\n";
-            return EXIT_FAILURE;
+    explicit TemporaryOutput(const fs::path& destination) {
+        auto pattern = (destination.parent_path() / ".venturi-XXXXXX").string();
+        if (!mkdtemp(pattern.data())) {
+            throw std::runtime_error("Unable to create a temporary output directory.");
         }
+        directory = pattern;
+        video = directory / ("output" + destination.extension().string());
     }
 
+    ~TemporaryOutput() {
+        std::error_code ignored;
+        fs::remove(video, ignored);
+        fs::remove(directory, ignored);
+    }
+};
+
+void enhanceVideoFrame(const cv::Mat& frame, DeviceBuffer& input, DeviceBuffer& output,
+                       const NppStreamContext& context, cv::VideoWriter& writer) {
+    const size_t rowBytes = frame.cols * sizeof(Npp32f);
+    const NppiSize roi{frame.cols, frame.rows};
+    cv::Mat green, pixels;
+    cv::extractChannel(frame, green, 1);
+    green.convertTo(pixels, CV_32F);
+    CUDA_CHECK(cudaMemcpy2D(input.ptr, input.pitch, pixels.ptr(), pixels.step,
+                            rowBytes, frame.rows, cudaMemcpyHostToDevice));
+    NPP_CHECK(nppiFilterScharrHorizBorder_32f_C1R_Ctx(
+        input.ptr, input.pitch, roi, {0, 0}, output.ptr, output.pitch, roi,
+        NPP_BORDER_REPLICATE, context));
+    CUDA_CHECK(cudaMemcpy2D(pixels.ptr(), pixels.step, output.ptr, output.pitch,
+                            rowBytes, frame.rows, cudaMemcpyDeviceToHost));
+
+    cv::Mat edges;
+    cv::convertScaleAbs(pixels, edges);
+    writer.write(edges);
+}
+
+void rejectSameFile(const fs::path& source, const fs::path& destination) {
+    if (fs::exists(source) && fs::exists(destination) && fs::equivalent(source, destination)) {
+        throw std::runtime_error("Input and output must be different files.");
+    }
+}
+
+void processVideo(const fs::path& source, const fs::path& destination) {
+    rejectSameFile(source, destination);
+    cv::VideoCapture capture(source.string());
+    if (!capture.isOpened()) {
+        throw std::runtime_error("Failed to open the source video file.");
+    }
+
+    const double fps = capture.get(cv::CAP_PROP_FPS);
+    cv::Mat frame;
+    if (!std::isfinite(fps) || fps <= 0 || !capture.read(frame)) {
+        throw std::runtime_error("Source must have a valid frame rate and decodable frames.");
+    }
+    const cv::Size size = frame.size();
+    TemporaryOutput temporary(destination);
+    cv::VideoWriter writer(temporary.video.string(), cv::VideoWriter::fourcc('m', 'p', '4', 'v'),
+                           fps, size, false);
+    if (!writer.isOpened()) {
+        throw std::runtime_error("Unable to open the output video writer.");
+    }
+
+    const auto context = defaultStreamContext();
+    const size_t rowBytes = size.width * sizeof(Npp32f);
+    DeviceBuffer input(rowBytes, size.height), output(rowBytes, size.height);
+    size_t written = 0;
+    do {
+        if (frame.size() != size) {
+            throw std::runtime_error("Source frame dimensions changed.");
+        }
+        enhanceVideoFrame(frame, input, output, context, writer);
+        ++written;
+    } while (capture.read(frame));
+    writer.release();
+    capture.release();
+
+    cv::VideoCapture encoded(temporary.video.string());
+    const double encodedFps = encoded.get(cv::CAP_PROP_FPS);
+    if (!encoded.isOpened() || !std::isfinite(encodedFps) || std::abs(encodedFps - fps) > 0.01) {
+        throw std::runtime_error("Output video is unreadable or has an unexpected frame rate.");
+    }
+    size_t decoded = 0;
+    while (encoded.read(frame)) {
+        if (frame.size() != size) {
+            throw std::runtime_error("Output video dimensions changed.");
+        }
+        ++decoded;
+    }
+    if (decoded != written) {
+        throw std::runtime_error("Output video frame count differs from the input.");
+    }
+    encoded.release();
+    rejectSameFile(source, destination);
+    fs::rename(temporary.video, destination);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc != 3) {
+        std::cerr << "Usage: " << argv[0] << " INPUT_VIDEO OUTPUT_VIDEO\n";
+        return EXIT_FAILURE;
+    }
+    try {
+        processVideo(argv[1], argv[2]);
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return EXIT_FAILURE;
+    }
     return EXIT_SUCCESS;
 }
