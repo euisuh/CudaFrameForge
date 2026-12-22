@@ -1,10 +1,18 @@
 import argparse
+from contextlib import contextmanager
+from itertools import chain
 import math
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import cv2
+
+MAX_BYTES = 1024 ** 3
+MAX_SIDE = 4096
+MAX_FRAME_PIXELS = 4096 * 2160
+MAX_FRAMES = 18_000
+MAX_TOTAL_PIXELS = 10_000_000_000
 
 
 def reject_same_file(source, destination):
@@ -18,31 +26,67 @@ def scharr_edges(frame):
     return cv2.convertScaleAbs(response)
 
 
-def video_info(path, expected=None):
-    capture = cv2.VideoCapture(str(path))
+@contextmanager
+def open_video(path):
+    path = Path(path).resolve()
+    if not path.is_file():
+        raise ValueError(f"Cannot read video; input must be a regular local file: {path}")
+    if path.stat().st_size > MAX_BYTES:
+        raise ValueError(f"Video exceeds the file size limit: {path}")
+    capture = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG, [
+        cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 10_000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 10_000,
+    ])
     try:
         fps = capture.get(cv2.CAP_PROP_FPS)
         if not capture.isOpened() or not math.isfinite(fps) or fps <= 0:
             raise ValueError(f"Cannot read video or frame rate: {path}")
-        size = (int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)),
-                int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT)))
-        count = 0
-        while True:
-            ok, frame = capture.read()
-            if not ok:
-                break
-            if frame.shape[1::-1] != size:
-                raise ValueError(f"Unexpected frame dimensions: {path}")
-            count += 1
-        if not count:
-            raise ValueError(f"No frames decoded: {path}")
+        width = capture.get(cv2.CAP_PROP_FRAME_WIDTH)
+        height = capture.get(cv2.CAP_PROP_FRAME_HEIGHT)
+        check_dimensions(width, height)
+        declared = capture.get(cv2.CAP_PROP_FRAME_COUNT)
+        if declared > MAX_FRAMES or declared * width * height > MAX_TOTAL_PIXELS:
+            raise ValueError(f"Video exceeds the processing limit: {path}")
+        yield fps, read_frames(capture, declared, path)
+    finally:
+        capture.release()
+
+
+def check_dimensions(width, height):
+    if not (0 < width <= MAX_SIDE and 0 < height <= MAX_SIDE and width * height <= MAX_FRAME_PIXELS):
+        raise ValueError("Video exceeds the frame dimensions limit or has invalid dimensions.")
+
+
+def read_frames(capture, declared, path):
+    count = 0
+    size = None
+    while True:
+        ok, frame = capture.read()
+        if not ok:
+            break
+        width, height = frame.shape[1::-1]
+        check_dimensions(width, height)
+        if size is not None and size != (width, height):
+            raise ValueError(f"Unexpected frame dimensions: {path}")
+        size = width, height
+        count += 1
+        if count > MAX_FRAMES or count * width * height > MAX_TOTAL_PIXELS:
+            raise ValueError(f"Video exceeds the processing limit: {path}")
+        yield frame
+    if count < declared and math.isfinite(declared) and declared.is_integer():
+        raise ValueError(f"Video ended early: decoded {count} of {int(declared)} frames: {path}")
+    if not count:
+        raise ValueError(f"No frames decoded: {path}")
+
+
+def video_info(path, expected=None):
+    with open_video(path) as (fps, frames):
+        for count, frame in enumerate(frames, 1):
+            size = frame.shape[1::-1]
         if expected is not None:
             expected_count, expected_size, expected_fps = expected
             if count != expected_count or size != expected_size or abs(fps - expected_fps) > 0.01:
                 raise ValueError(f"Output video does not match the source count, size or FPS: {path}")
         return count, size, fps
-    finally:
-        capture.release()
 
 
 def edge_detection(input_video_path, output_video_path):
@@ -50,30 +94,17 @@ def edge_detection(input_video_path, output_video_path):
     reject_same_file(source, destination)
     with TemporaryDirectory(prefix=".venturi-", dir=destination.parent) as directory:
         temporary = Path(directory) / ("output" + destination.suffix)
-        capture = cv2.VideoCapture(str(source))
-        try:
-            fps = capture.get(cv2.CAP_PROP_FPS)
-            if not capture.isOpened() or not math.isfinite(fps) or fps <= 0:
-                raise ValueError(f"Cannot read video or frame rate: {source}")
-            ok, frame = capture.read()
-            if not ok:
-                raise ValueError(f"No frames decoded: {source}")
-            size = frame.shape[1::-1]
+        with open_video(source) as (fps, frames):
+            first = next(frames)
+            size = first.shape[1::-1]
             writer = cv2.VideoWriter(str(temporary), cv2.VideoWriter_fourcc(*"mp4v"), fps, size, False)
             try:
                 if not writer.isOpened():
                     raise ValueError(f"Cannot open video writer: {destination}")
-                count = 0
-                while ok:
-                    if frame.shape[1::-1] != size:
-                        raise ValueError("Source frame dimensions changed.")
+                for count, frame in enumerate(chain((first,), frames), 1):
                     writer.write(scharr_edges(frame))
-                    count += 1
-                    ok, frame = capture.read()
             finally:
                 writer.release()
-        finally:
-            capture.release()
         video_info(temporary, (count, size, fps))
         reject_same_file(source, destination)
         os.replace(temporary, destination)

@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import cv2
 import numpy as np
 
-from utils.benchmark import benchmark
+from utils.benchmark import DEFAULT_BINARY, benchmark, gpu_inventory
 from utils.venturi import edge_detection, scharr_edges, video_info
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -96,14 +96,74 @@ class VideoTests(unittest.TestCase):
             edge_detection(self.source, self.output)
         self.assertEqual(self.output.read_bytes(), b"old output")
 
+    def write_truncated_clip(self):
+        source = self.workdir / "truncated.avi"
+        writer = cv2.VideoWriter(str(source), cv2.VideoWriter_fourcc(*"MJPG"), FPS, SIZE)
+        self.assertTrue(writer.isOpened())
+        try:
+            for index in range(48):
+                writer.write(np.full((SIZE[1], SIZE[0], 3), index, dtype=np.uint8))
+        finally:
+            writer.release()
+        data = source.read_bytes()
+        chunk = data.index(b"movi") + 4
+        length = int.from_bytes(data[chunk + 4:chunk + 8], "little")
+        source.write_bytes(data[:chunk + 8 + length + length % 2])
+        return source
+
+    def test_truncated_source_preserves_destination(self):
+        source = self.write_truncated_clip()
+        self.output.write_bytes(b"old output")
+        with self.assertRaisesRegex(ValueError, "decoded 1 of 48 frames"):
+            edge_detection(source, self.output)
+        self.assertEqual(self.output.read_bytes(), b"old output")
+        with self.assertRaisesRegex(ValueError, "decoded 1 of 48 frames"):
+            video_info(source)
+
+    def test_non_regular_input_never_reaches_decoder(self):
+        os.mkfifo(self.source)
+        with patch("utils.venturi.cv2.VideoCapture") as capture:
+            with self.assertRaisesRegex(ValueError, "regular local file"):
+                edge_detection(self.source, self.output)
+            capture.assert_not_called()
+
+    def test_declared_file_size_is_bounded_before_opening(self):
+        self.write_clip()
+        with patch("utils.venturi.MAX_BYTES", 1), patch("utils.venturi.cv2.VideoCapture") as capture:
+            with self.assertRaisesRegex(ValueError, "file size limit"):
+                video_info(self.source)
+            capture.assert_not_called()
+
+    def test_processing_budget_applies_with_unknown_frame_count(self):
+        self.source.touch()
+        capture = Mock()
+        capture.get.side_effect = {
+            cv2.CAP_PROP_FRAME_COUNT: 0.0, cv2.CAP_PROP_FPS: FPS,
+            cv2.CAP_PROP_FRAME_WIDTH: SIZE[0], cv2.CAP_PROP_FRAME_HEIGHT: SIZE[1],
+        }.get
+        capture.read.return_value = (True, np.zeros((SIZE[1], SIZE[0], 3), dtype=np.uint8))
+        with patch("utils.venturi.MAX_FRAMES", 1), patch("utils.venturi.cv2.VideoCapture", return_value=capture):
+            with self.assertRaisesRegex(ValueError, "processing limit"):
+                video_info(self.source)
+        self.assertEqual(capture.read.call_count, 2)
+        capture.release.assert_called_once()
+
     def test_wrapper_passes_paths_as_literal_arguments(self):
-        binary = self.workdir / "venturi_processor"
+        checkout = self.workdir / "checkout with spaces"
+        checkout.mkdir()
+        wrapper = checkout / "run.sh"
+        wrapper.write_bytes((ROOT / "run.sh").read_bytes())
+        binary = checkout / "venturi_processor"
         binary.write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n')
         binary.chmod(0o755)
+        decoy = self.workdir / binary.name
+        decoy.write_text("#!/bin/bash\nexit 99\n")
+        decoy.chmod(0o755)
         paths = ["input with spaces.mp4", 'output $name $(printf marker).mp4']
-        result = subprocess.run(["bash", ROOT / "run.sh", *paths], cwd=self.workdir,
+        result = subprocess.run(["bash", wrapper, *paths], cwd=self.workdir,
                                 check=True, capture_output=True, text=True)
         self.assertEqual(result.stdout.splitlines(), paths)
+        self.assertEqual(DEFAULT_BINARY, ROOT / binary.name)
 
     def test_synthetic_benchmark_leaves_existing_videos_alone(self):
         for name in ("bench_cpu.mp4", "bench_gpu.mp4"):
@@ -128,14 +188,42 @@ class VideoTests(unittest.TestCase):
         binary.write_text('#!/bin/bash\ncp -- "${2%/*}/cpu.mp4" "$2"\n')
         binary.chmod(0o755)
         args = Namespace(input_video=self.source, synthetic=False, workdir=self.workdir,
-                         binary=binary, runs=1, warmup=0)
+                         synthetic_hd=False, binary=binary, runs=1, warmup=0)
 
-        with patch("utils.benchmark.gpu_available", return_value=True):
+        devices = [{"index": 0, "name": "Test GPU", "driver_version": "123.45"}]
+        with patch("utils.benchmark.gpu_inventory", return_value=devices):
             result = benchmark(args)
             self.assertEqual(result["gpu"]["mean_absolute_pixel_error"], 0)
+            self.assertEqual(result["gpu"]["host_devices"], devices)
             binary.write_text("#!/bin/bash\nexit 0\n")
             with self.assertRaisesRegex(ValueError, "Cannot read"):
                 benchmark(args)
+            binary.write_text(
+                '#!/bin/bash\nmarker="${2%/*}/warmup-done"\n'
+                'if [[ ! -e "$marker" ]]; then\n'
+                '  cp -- "${2%/*}/cpu.mp4" "$2" && touch "$marker"\n'
+                'fi\n'
+            )
+            args.warmup = 1
+            with self.assertRaisesRegex(ValueError, "Cannot read fresh GPU benchmark output"):
+                benchmark(args)
+
+    def test_gpu_inventory_parses_multiple_cards(self):
+        probe = subprocess.CompletedProcess([], 0, "0, GPU A, 123.45\n1, GPU B, 123.45\n")
+        with patch("utils.benchmark.shutil.which", return_value="/test/nvidia-smi"):
+            with patch("utils.benchmark.subprocess.run", return_value=probe):
+                self.assertEqual(gpu_inventory(), [
+                    {"index": 0, "name": "GPU A", "driver_version": "123.45"},
+                    {"index": 1, "name": "GPU B", "driver_version": "123.45"},
+                ])
+
+    def test_hd_benchmark_reports_reference_workload(self):
+        args = Namespace(input_video=None, synthetic=False, workdir=self.workdir,
+                         synthetic_hd=True, binary=self.workdir / "missing", runs=1, warmup=0)
+        result = benchmark(args)
+        self.assertEqual(result["input"], "moving-green-band-1080p-v1")
+        self.assertEqual((result["frames"], result["frame_size"], result["source_fps"]),
+                         (48, (1920, 1080), 24))
 
     @unittest.skipUnless(os.environ.get("VENTURI_TEST_GPU") == "1", "requires NVIDIA hardware and a CUDA build")
     def test_gpu_matches_cpu_including_frame_borders(self):
@@ -164,3 +252,10 @@ class VideoTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("different files", result.stderr)
         self.assertEqual(self.source.read_bytes(), original)
+
+        self.output.write_bytes(b"old output")
+        result = subprocess.run([*command, self.write_truncated_clip(), self.output],
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("decoded 1 of 48 frames", result.stderr)
+        self.assertEqual(self.output.read_bytes(), b"old output")

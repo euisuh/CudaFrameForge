@@ -77,7 +77,7 @@ cd CudaFrameForge
 make build
 ```
 
-Process a local video from the repository root:
+Process a local video:
 
 ```bash
 ./run.sh "/path/to/input clip.mp4" "/path/to/output clip.mp4"
@@ -88,6 +88,17 @@ processors write grayscale MP4V at the input dimensions and frame rate. They
 reject input/output aliases, including symbolic and hard links, and atomically
 replace the destination only after decoding and validating the completed video.
 The output contains video frames only. `make clean` removes the executable.
+The wrapper locates the executable beside itself and resolves relative video
+paths from the caller's working directory.
+
+The processors require regular local files and use OpenCV's FFmpeg backend
+with 10-second open and read timeouts. Inputs are capped at 1 GiB, 4,096 pixels
+per side, 4,096 × 2,160 pixels per frame, 18,000 frames, and 10 billion decoded
+pixels. An early end before a positive whole-number frame count reported by the
+backend fails the run and preserves any existing destination. Frame counts can
+be estimates. With an unavailable count, OpenCV may report a decode failure as
+the end of a file. These limits bound application processing, while decoder
+allocations and container handling remain the responsibility of FFmpeg.
 
 ## Benchmark
 
@@ -96,12 +107,15 @@ Install the Python dependencies and run the standard clip or provide your own:
 ```bash
 python3 -m pip install opencv-python-headless numpy
 python3 utils/benchmark.py --synthetic --runs 3
+python3 utils/benchmark.py --synthetic-hd --runs 5
 python3 utils/benchmark.py "/path/to/input clip.mp4" --runs 3
 ```
 
 `--synthetic` generates **moving-green-band-v1**, a 48-frame, 320 × 180 clip at
 24 FPS. The band exercises both edge polarities and touches the image borders.
 The pattern is fixed, and encoded bytes can vary with the local codec.
+`--synthetic-hd` generates **moving-green-band-1080p-v1**, the same pattern
+scaled to 1,920 × 1,080 with the same frame count and frame rate.
 
 The JSON report at `results/benchmark.json` records machine and OpenCV versions,
 source dimensions and FPS, per-run seconds, mean seconds and throughput.
@@ -111,6 +125,16 @@ the CPU/GPU wall-clock ratio and decoded pixel mean absolute error
 Timing includes decode, encode and output validation, plus process launch and
 CUDA initialization for each GPU run. By default each backend gets one untimed
 warm-up. Output videos live in a private temporary directory per invocation.
+Each GPU run starts without a previous output and must create a nonempty file.
+The default executable is the build in this checkout. Use `--binary` to select
+a different build explicitly.
+
+For cross-GPU comparisons, choose the same reference clip, run count, warm-up
+count and repo revision. On multi-GPU hosts, select one card with
+`CUDA_VISIBLE_DEVICES`. The GPU report lists host GPU models and driver
+versions from `nvidia-smi`. Share the JSON from `--out` alongside the selected
+GPU, repo revision and CUDA Toolkit version. Compare decoded pixel error
+alongside throughput.
 
 ## Checks
 

@@ -8,6 +8,20 @@ namespace fs = std::filesystem;
 
 namespace {
 
+// Keep these limits aligned with utils/venturi.py.
+constexpr auto maxBytes = 1024ULL * 1024 * 1024;
+constexpr auto maxSide = 4096;
+constexpr auto maxFramePixels = 4096 * 2160;
+constexpr auto maxFrames = 18000;
+constexpr auto maxTotalPixels = 10000000000ULL;
+
+void checkDimensions(double width, double height) {
+    if (!(width > 0 && height > 0 && width <= maxSide && height <= maxSide &&
+          width * height <= maxFramePixels)) {
+        throw std::runtime_error("Video exceeds the frame dimensions limit or has invalid dimensions.");
+    }
+}
+
 NppStreamContext defaultStreamContext() {
     NppStreamContext context{};
     cudaDeviceProp device{};
@@ -70,18 +84,35 @@ void rejectSameFile(const fs::path& source, const fs::path& destination) {
 }
 
 void processVideo(const fs::path& source, const fs::path& destination) {
+    if (!fs::is_regular_file(source)) {
+        throw std::runtime_error("Input must be a regular local file.");
+    }
+    const auto localSource = fs::canonical(source);
+    if (fs::file_size(localSource) > maxBytes) {
+        throw std::runtime_error("Video exceeds the file size limit.");
+    }
     rejectSameFile(source, destination);
-    cv::VideoCapture capture(source.string());
+    cv::VideoCapture capture(localSource.string(), cv::CAP_FFMPEG,
+                             {cv::CAP_PROP_OPEN_TIMEOUT_MSEC, 10000,
+                              cv::CAP_PROP_READ_TIMEOUT_MSEC, 10000});
     if (!capture.isOpened()) {
         throw std::runtime_error("Failed to open the source video file.");
     }
 
     const double fps = capture.get(cv::CAP_PROP_FPS);
+    const double width = capture.get(cv::CAP_PROP_FRAME_WIDTH);
+    const double height = capture.get(cv::CAP_PROP_FRAME_HEIGHT);
+    checkDimensions(width, height);
+    const double declared = capture.get(cv::CAP_PROP_FRAME_COUNT);
+    if (declared > maxFrames || declared * width * height > maxTotalPixels) {
+        throw std::runtime_error("Video exceeds the processing limit.");
+    }
     cv::Mat frame;
     if (!std::isfinite(fps) || fps <= 0 || !capture.read(frame)) {
         throw std::runtime_error("Source must have a valid frame rate and decodable frames.");
     }
     const cv::Size size = frame.size();
+    checkDimensions(size.width, size.height);
     TemporaryOutput temporary(destination);
     cv::VideoWriter writer(temporary.video.string(), cv::VideoWriter::fourcc('m', 'p', '4', 'v'),
                            fps, size, false);
@@ -97,9 +128,15 @@ void processVideo(const fs::path& source, const fs::path& destination) {
         if (frame.size() != size) {
             throw std::runtime_error("Source frame dimensions changed.");
         }
+        if (++written > maxFrames || written * size.width * size.height > maxTotalPixels) {
+            throw std::runtime_error("Video exceeds the processing limit.");
+        }
         enhanceVideoFrame(frame, input, output, context, writer);
-        ++written;
     } while (capture.read(frame));
+    if (written < declared && std::isfinite(declared) && std::floor(declared) == declared) {
+        throw std::runtime_error("Video ended early: decoded " + std::to_string(written) +
+                                 " of " + std::to_string(static_cast<size_t>(declared)) + " frames.");
+    }
     writer.release();
     capture.release();
 
@@ -113,7 +150,9 @@ void processVideo(const fs::path& source, const fs::path& destination) {
         if (frame.size() != size) {
             throw std::runtime_error("Output video dimensions changed.");
         }
-        ++decoded;
+        if (++decoded > written) {
+            throw std::runtime_error("Output video frame count differs from the input.");
+        }
     }
     if (decoded != written) {
         throw std::runtime_error("Output video frame count differs from the input.");
