@@ -4,6 +4,8 @@ from itertools import chain
 import math
 import os
 from pathlib import Path
+import stat
+import sys
 from tempfile import TemporaryDirectory
 from threading import Lock
 
@@ -18,8 +20,14 @@ CAPTURE_OPTIONS = "format_whitelist;mov,avi|protocol_whitelist;file|enable_drefs
 _capture_lock = Lock()
 
 
-def reject_same_file(source, destination):
-    if destination.exists() and source.exists() and source.samefile(destination):
+def reject_same_file(source, destination, *, source_stat=None):
+    try:
+        destination_stat = destination.stat()
+        if source_stat is None:
+            source_stat = source.stat()
+    except FileNotFoundError:
+        return
+    if os.path.samestat(source_stat, destination_stat):
         raise ValueError("Input and output must be different files.")
 
 
@@ -30,12 +38,32 @@ def scharr_edges(frame):
 
 
 @contextmanager
+def _open_input(path):
+    path = Path(path).absolute()
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as error:
+        raise ValueError(f"Cannot read video: {path}: {error.strerror}") from error
+    try:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError(f"Cannot read video; input must be a regular local file: {path}")
+        if metadata.st_size > MAX_BYTES:
+            raise ValueError(f"Video exceeds the file size limit: {path}")
+        fd_directory = "/proc/self/fd" if sys.platform == "linux" else "/dev/fd"
+        yield f"{fd_directory}/{fd}", metadata
+    finally:
+        os.close(fd)
+
+
+@contextmanager
 def open_video(path):
-    path = Path(path).resolve()
-    if not path.is_file():
-        raise ValueError(f"Cannot read video; input must be a regular local file: {path}")
-    if path.stat().st_size > MAX_BYTES:
-        raise ValueError(f"Video exceeds the file size limit: {path}")
+    with _open_input(path) as (fd_path, _), _decode_video(path, fd_path) as video:
+        yield video
+
+
+@contextmanager
+def _decode_video(path, fd_path):
     if cv2.__version__.startswith("4.11."):
         raise ValueError("OpenCV 4.11 ignores FFmpeg capture options. Use OpenCV 4.12 or newer.")
     # OpenCV only accepts FFmpeg demuxer options through the process environment.
@@ -44,7 +72,7 @@ def open_video(path):
         previous = os.environ.get(options_key)
         os.environ[options_key] = CAPTURE_OPTIONS
         try:
-            capture = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG, [
+            capture = cv2.VideoCapture(fd_path, cv2.CAP_FFMPEG, [
                 cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 10_000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 10_000,
             ])
         finally:
@@ -111,23 +139,25 @@ def edge_detection(input_video_path, output_video_path):
     source, destination = Path(input_video_path), Path(output_video_path)
     if destination.suffix != ".mp4":
         raise ValueError("Output path must end in .mp4.")
-    reject_same_file(source, destination)
-    with TemporaryDirectory(prefix=".venturi-", dir=destination.parent) as directory:
-        temporary = Path(directory) / "output.mp4"
-        with open_video(source) as (fps, frames):
-            first = next(frames)
-            size = first.shape[1::-1]
-            writer = cv2.VideoWriter(str(temporary), cv2.VideoWriter_fourcc(*"mp4v"), fps, size, False)
-            try:
-                if not writer.isOpened():
-                    raise ValueError(f"Cannot open video writer: {destination}")
-                for count, frame in enumerate(chain((first,), frames), 1):
-                    writer.write(scharr_edges(frame))
-            finally:
-                writer.release()
-        video_info(temporary, (count, size, fps))
-        reject_same_file(source, destination)
-        os.replace(temporary, destination)
+    with _open_input(source) as (fd_path, source_stat):
+        reject_same_file(source, destination, source_stat=source_stat)
+        with TemporaryDirectory(prefix=".venturi-", dir=destination.parent) as directory:
+            temporary = Path(directory) / "output.mp4"
+            with _decode_video(source, fd_path) as (fps, frames):
+                first = next(frames)
+                size = first.shape[1::-1]
+                writer = cv2.VideoWriter(str(temporary), cv2.VideoWriter_fourcc(*"mp4v"), fps, size, False)
+                try:
+                    if not writer.isOpened():
+                        raise ValueError(f"Cannot open video writer: {destination}")
+                    for count, frame in enumerate(chain((first,), frames), 1):
+                        writer.write(scharr_edges(frame))
+                finally:
+                    writer.release()
+            video_info(temporary, (count, size, fps))
+            temporary.chmod(0o600)
+            reject_same_file(source, destination, source_stat=source_stat)
+            os.replace(temporary, destination)
 
 
 if __name__ == "__main__":

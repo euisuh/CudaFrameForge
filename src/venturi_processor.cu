@@ -3,6 +3,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 
@@ -61,6 +64,20 @@ struct TemporaryOutput {
     }
 };
 
+struct InputFile {
+    const int fd;
+
+    explicit InputFile(const fs::path& path) : fd(open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC)) {
+        if (fd < 0) {
+            throw std::runtime_error("Unable to open the input file.");
+        }
+    }
+
+    InputFile(const InputFile&) = delete;
+    InputFile& operator=(const InputFile&) = delete;
+    ~InputFile() { close(fd); }
+};
+
 void enhanceVideoFrame(const cv::Mat& frame, DeviceBuffer& input, DeviceBuffer& output,
                        const NppStreamContext& context, cv::VideoWriter& writer) {
     const size_t rowBytes = frame.cols * sizeof(Npp32f);
@@ -81,8 +98,10 @@ void enhanceVideoFrame(const cv::Mat& frame, DeviceBuffer& input, DeviceBuffer& 
     writer.write(edges);
 }
 
-void rejectSameFile(const fs::path& source, const fs::path& destination) {
-    if (fs::exists(source) && fs::exists(destination) && fs::equivalent(source, destination)) {
+void rejectSameFile(const struct stat& source, const fs::path& destination) {
+    struct stat target{};
+    if (stat(destination.c_str(), &target) == 0 &&
+        source.st_dev == target.st_dev && source.st_ino == target.st_ino) {
         throw std::runtime_error("Input and output must be different files.");
     }
 }
@@ -91,21 +110,22 @@ void processVideo(const fs::path& source, const fs::path& destination) {
     if (destination.extension() != ".mp4") {
         throw std::runtime_error("Output path must end in .mp4.");
     }
-    if (!fs::is_regular_file(source)) {
+    const InputFile localSource(source);
+    struct stat sourceMetadata{};
+    if (fstat(localSource.fd, &sourceMetadata) != 0 || !S_ISREG(sourceMetadata.st_mode)) {
         throw std::runtime_error("Input must be a regular local file.");
     }
-    const auto localSource = fs::canonical(source);
-    if (fs::file_size(localSource) > maxBytes) {
+    if (static_cast<unsigned long long>(sourceMetadata.st_size) > maxBytes) {
         throw std::runtime_error("Video exceeds the file size limit.");
     }
-    rejectSameFile(source, destination);
+    rejectSameFile(sourceMetadata, destination);
     if (cv::getVersionMajor() == 4 && cv::getVersionMinor() == 11) {
         throw std::runtime_error("OpenCV 4.11 ignores FFmpeg capture options. Use OpenCV 4.12 or newer.");
     }
     if (setenv("OPENCV_FFMPEG_CAPTURE_OPTIONS", captureOptions, 1) != 0) {
         throw std::runtime_error("Unable to configure FFmpeg input restrictions.");
     }
-    cv::VideoCapture capture(localSource.string(), cv::CAP_FFMPEG,
+    cv::VideoCapture capture("/proc/self/fd/" + std::to_string(localSource.fd), cv::CAP_FFMPEG,
                              {cv::CAP_PROP_OPEN_TIMEOUT_MSEC, 10000,
                               cv::CAP_PROP_READ_TIMEOUT_MSEC, 10000});
     if (!capture.isOpened()) {
@@ -171,7 +191,10 @@ void processVideo(const fs::path& source, const fs::path& destination) {
         throw std::runtime_error("Output video frame count differs from the input.");
     }
     encoded.release();
-    rejectSameFile(source, destination);
+    if (chmod(temporary.video.c_str(), S_IRUSR | S_IWUSR) != 0) {
+        throw std::runtime_error("Unable to set private output permissions.");
+    }
+    rejectSameFile(sourceMetadata, destination);
     fs::rename(temporary.video, destination);
 }
 

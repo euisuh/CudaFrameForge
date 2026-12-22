@@ -87,12 +87,17 @@ You can invoke `./venturi_processor` with the same two paths. Both CUDA and CPU
 processors write grayscale MP4V at the input dimensions and frame rate. They
 reject input/output aliases, including symbolic and hard links, and atomically
 replace the destination only after decoding and validating the completed video.
+Published videos have owner-only read and write permissions (`0600`).
 The output contains video frames only. `make clean` removes the executable.
 The wrapper locates the executable beside itself and resolves relative video
 paths from the caller's working directory.
 
 The processors use OpenCV's FFmpeg backend with 10-second open and read
 timeouts. Inputs must be regular local files in the MOV/MP4 family or AVI.
+Both processors validate the opened file descriptor and pass its path to
+FFmpeg (`/proc/self/fd` on Linux and `/dev/fd` for the Python reference on
+macOS). Replacing the input pathname during processing leaves the decoder
+reading the same file.
 FFmpeg checks the detected container, so playlist and concat manifests are
 rejected even when renamed. External MOV tracks are disabled. Output paths
 must end in `.mp4` and video dimensions must be even.
@@ -172,11 +177,13 @@ are needed.
 | Concat manifest named `manifest.mp4` | Reject and preserve the destination |
 | MJPEG AVI cut after its first frame | Reject with the decoded and declared counts |
 | Three-frame 94 × 62 MJPEG AVI at 30000/1001 FPS | Preserve count, dimensions and FPS within 0.01 FPS |
+| Four-frame 98 × 66 lossless FFV1 AVI with a low-contrast moving band | Preserve metadata and detect both edge polarities below saturation |
+| FIFO and sparse file over 1 GiB | Reject before decoding and preserve the destination |
 
 Run `make test` for the CPU cases. With CUDA built, the CLI rejection tests
 also run without a GPU. Set `VENTURI_TEST_GPU=1` to compare decoded CPU and
-CUDA output for the fractional-FPS clip using a green-channel mean absolute
-error limit of 2 on the 0–255 scale.
+CUDA output for the fractional-FPS and low-contrast clips using a
+green-channel mean absolute error limit of 2 on the 0–255 scale.
 
 To contribute a case, add a small deterministic generator in
 [`tests/test_video.py`](tests/test_video.py), document its expected result

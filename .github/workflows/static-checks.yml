@@ -38,4 +38,7 @@ jobs:
       - name: Compile CUDA without a GPU
         run: make build
       - name: Check CUDA input and output rejection without a GPU
-        run: PYTHONPATH=tests /usr/bin/python3 -m unittest -v test_video.VideoTests.test_cuda_cli_rejects_manifest_and_playlist_output
+        run: |
+          PYTHONPATH=tests /usr/bin/python3 -m unittest -v \
+            test_video.VideoTests.test_cuda_cli_rejects_manifest_and_playlist_output \
+            test_video.VideoTests.test_cuda_cli_checks_open_file_type_and_size

@@ -2,6 +2,7 @@ from argparse import Namespace
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -27,13 +28,13 @@ class VideoTests(unittest.TestCase):
         self.source = self.workdir / "input clip.mp4"
         self.output = self.workdir / "output clip.mp4"
 
-    def write_clip(self, codec="mp4v", fps=FPS, size=SIZE, frames=1):
+    def write_clip(self, codec="mp4v", fps=FPS, size=SIZE, frames=1, level=240):
         writer = cv2.VideoWriter(str(self.source), cv2.VideoWriter_fourcc(*codec), fps, size)
         self.assertTrue(writer.isOpened())
         try:
             for index in range(frames):
                 frame = np.zeros((size[1], size[0], 3), dtype=np.uint8)
-                frame[1 + index:32 + index, :, 1] = 240
+                frame[1 + index:32 + index, :, 1] = level
                 writer.write(frame)
         finally:
             writer.release()
@@ -64,6 +65,38 @@ class VideoTests(unittest.TestCase):
         edge_detection(self.source, self.output)
         self.check_output()
         self.assertEqual(set(self.workdir.iterdir()), {self.source, self.output})
+
+    def test_cpu_publishes_private_output(self):
+        self.write_clip()
+        self.output.touch(mode=0o600)
+        replace = os.replace
+
+        def check_before_publish(source, destination):
+            self.assertEqual(stat.S_IMODE(source.stat().st_mode), 0o600)
+            replace(source, destination)
+
+        previous_umask = os.umask(0o022)
+        try:
+            with patch("utils.venturi.os.replace", side_effect=check_before_publish) as publish:
+                edge_detection(self.source, self.output)
+        finally:
+            os.umask(previous_umask)
+        publish.assert_called_once()
+        self.assertEqual(stat.S_IMODE(self.output.stat().st_mode), 0o600)
+
+    def test_decoder_uses_validated_input_after_path_replacement(self):
+        self.write_clip()
+        replacement = self.workdir / "replacement"
+        replacement.write_bytes(b"invalid video")
+        capture = cv2.VideoCapture
+
+        def swap_source(*args):
+            replacement.replace(self.source)
+            return capture(*args)
+
+        with patch("utils.venturi.cv2.VideoCapture", side_effect=swap_source):
+            self.assertEqual(video_info(self.source), (1, SIZE, FPS))
+        self.assertEqual(self.source.read_bytes(), b"invalid video")
 
     def test_same_file_aliases_are_rejected(self):
         self.write_clip()
@@ -130,13 +163,28 @@ class VideoTests(unittest.TestCase):
                 self.assertEqual(destination.read_bytes(), b"old output")
         self.assertEqual(set(self.workdir.iterdir()), {manifest, self.source, self.output, playlist})
 
+    @unittest.skipUnless(DEFAULT_BINARY.is_file(), "requires a CUDA build, no GPU needed")
+    def test_cuda_cli_checks_open_file_type_and_size(self):
+        fifo = self.workdir / "input.fifo"
+        os.mkfifo(fifo)
+        with self.source.open("wb") as source:
+            source.truncate(1024 ** 3 + 1)
+        self.output.write_bytes(b"old output")
+        for source, error in ((fifo, "regular local file"), (self.source, "file size limit")):
+            with self.subTest(source=source):
+                run = subprocess.run([DEFAULT_BINARY, source, self.output], capture_output=True,
+                                     text=True, timeout=10)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn(error, run.stderr)
+                self.assertEqual(self.output.read_bytes(), b"old output")
+
     def test_non_mp4_output_is_rejected_before_opening_input(self):
         playlist = self.workdir / "output.m3u8"
         playlist.write_bytes(b"old output")
-        with patch("utils.venturi.open_video") as capture:
+        with patch("utils.venturi.os.open") as open_input:
             with self.assertRaisesRegex(ValueError, r"\.mp4"):
                 edge_detection(self.source, playlist)
-            capture.assert_not_called()
+            open_input.assert_not_called()
         self.assertEqual(set(self.workdir.iterdir()), {playlist})
         self.assertEqual(playlist.read_bytes(), b"old output")
 
@@ -227,6 +275,30 @@ class VideoTests(unittest.TestCase):
             gpu_output = self.workdir / "gpu.mp4"
             subprocess.run([DEFAULT_BINARY, self.source, gpu_output], check=True)
             video_info(gpu_output, (count, decoded_size, decoded_fps))
+            self.assertLessEqual(mean_absolute_error(self.output, gpu_output, frames), 2)
+
+    def test_corpus_low_contrast_lossless_avi(self):
+        self.source = self.workdir / "low contrast.avi"
+        size, frames = (98, 66), 4
+        self.write_clip("FFV1", FPS, size, frames, level=8)
+        edge_detection(self.source, self.output)
+        expected = (frames, size, FPS)
+        video_info(self.output, expected)
+        capture = cv2.VideoCapture(str(self.output))
+        try:
+            ok, frame = capture.read()
+            self.assertTrue(ok)
+            for row in (0, 1, 31, 32):
+                self.assertAlmostEqual(frame[row, :, 1].mean(), 128, delta=10)
+            self.assertLess(frame[16, :, 1].mean(), 10)
+        finally:
+            capture.release()
+        if os.environ.get("VENTURI_TEST_GPU") == "1":
+            gpu_output = self.workdir / "gpu.mp4"
+            gpu_output.touch(mode=0o600)
+            subprocess.run([DEFAULT_BINARY, self.source, gpu_output], check=True)
+            self.assertEqual(stat.S_IMODE(gpu_output.stat().st_mode), 0o600)
+            video_info(gpu_output, expected)
             self.assertLessEqual(mean_absolute_error(self.output, gpu_output, frames), 2)
 
     def test_wrapper_passes_paths_as_literal_arguments(self):
